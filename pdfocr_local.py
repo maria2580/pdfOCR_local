@@ -48,21 +48,28 @@ def _copy_engine_file(src, dst_dir):
 
 
 def ensure_engine_files():
-    """OneOCR 엔진 파일이 ~/.config/oneocr 에 없으면 프로젝트 폴더에서 복사한다."""
-    src_dir = os.path.join(PROJECT_DIR, "oneocr_files")
+    """OneOCR 엔진 파일을 ~/.config/oneocr 에 준비한다.
+
+    프로젝트 백업본(oneocr_files) → 윈도우 앱 패키지(캡처 도구/Photos) 순으로
+    찾는다. 저장소를 갓 클론한 직후에는 백업본이 없으므로(.gitignore 대상)
+    앱 패키지에서 자동으로 가져온다.
+    """
     missing = [f for f in ENGINE_FILES if not os.path.isfile(os.path.join(CONFIG_DIR, f))]
     if not missing:
         return
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    for name in missing:
-        src = os.path.join(src_dir, name)
-        if not os.path.isfile(src):
-            raise FileNotFoundError(
-                f"OneOCR 엔진 파일을 찾을 수 없습니다: {src}\n"
-                "윈도우 캡처 도구(Snipping Tool) 폴더에서 "
-                f"{', '.join(ENGINE_FILES)} 를 {src_dir} 에 복사해 주세요."
-            )
-        _copy_engine_file(src, CONFIG_DIR)
+    src_dir = os.path.join(PROJECT_DIR, "oneocr_files")
+    if all(os.path.isfile(os.path.join(src_dir, f)) for f in ENGINE_FILES):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        for name in missing:
+            _copy_engine_file(os.path.join(src_dir, name), CONFIG_DIR)
+        return
+    print("OneOCR 엔진 파일이 없어 윈도우 앱 패키지에서 가져옵니다...")
+    if not restore_engine_files():
+        raise FileNotFoundError(
+            "OneOCR 엔진 파일을 찾을 수 없습니다.\n"
+            "윈도우 캡처 도구(Snipping Tool)나 Photos 앱이 설치되어 있지 않은 것 같습니다.\n"
+            f"캡처 도구 폴더에서 {', '.join(ENGINE_FILES)} 를 {src_dir} 에 직접 복사해 주세요."
+        )
 
 
 def find_appx_engine_sources():

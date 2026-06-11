@@ -26,6 +26,23 @@
 | `requirements.txt` | venv 재구성용 패키지 목록 |
 | `%USERPROFILE%\.config\oneocr\` | oneocr 파이썬 바인딩이 엔진을 로드하는 실제 위치 |
 
+## 처음 설치 (클론 직후)
+
+```powershell
+git clone https://github.com/maria2580/pdfOCR_local.git
+cd pdfOCR_local
+
+# 반드시 Python 3.12 — rapidocr가 3.13+ 미지원 (3.12가 없으면 uv가 자동 다운로드)
+uv venv --python 3.12 .venv
+uv pip install -r requirements.txt
+
+# 설치: 우클릭 메뉴 등록 + OneOCR 엔진 파일을 캡처 도구에서 자동 복사
+.venv\Scripts\python.exe pdfocr_local.py
+```
+
+OneOCR 엔진 파일(~114MB)은 저장소에 포함되지 않으며, 첫 실행 시 이 PC의
+캡처 도구(Snipping Tool) 또는 Photos 앱 패키지에서 자동으로 가져옵니다.
+
 ## 명령어
 
 ```powershell
