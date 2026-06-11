@@ -1,0 +1,18 @@
+# Claude Code 세션 설정
+.claude/
+
+# 가상환경 (requirements.txt로 재구성)
+.venv/
+
+# OneOCR 엔진 바이너리 (캡처 도구/Photos 패키지에서 자동 복구됨, MS 소유 파일)
+oneocr_files/
+
+# 테스트 산출물 (make_test_pdf.py로 재생성)
+테스트 문서*.pdf
+테스트 문서*.txt
+test_image.png
+run_log.txt
+
+# Python
+__pycache__/
+*.pyc
