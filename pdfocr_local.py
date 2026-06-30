@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-pdfOCR_local — PDF를 페이지별 이미지로 변환해 OneOCR(윈도우 캡처 도구 엔진)로
-텍스트를 추출한다. 두 가지 출력 모드를 우클릭 메뉴로 제공한다.
+pdfOCR_local — PDF·이미지(jpg/png/bmp/tif/gif/webp)를 페이지별 이미지로 다뤄
+OneOCR(윈도우 캡처 도구 엔진)로 텍스트를 추출한다. 두 가지 출력 모드를 PDF·이미지
+파일 우클릭 메뉴로 제공한다.
   - 텍스트로 변환:        같은 이름의 .txt 저장
   - 검색 가능한 PDF로 변환: 이미지 위에 투명 텍스트를 얹어 드래그·검색 가능한
                           이름_OCR.pdf 저장
 
 사용법:
-    python pdfocr_local.py              # 우클릭 컨텍스트 메뉴 등록 (설치)
-    python pdfocr_local.py --uninstall  # 컨텍스트 메뉴 제거
-    python pdfocr_local.py --txt <PDF>  # txt로 저장 (기본)
-    python pdfocr_local.py --pdf <PDF>  # 검색 가능한 PDF로 저장
+    python pdfocr_local.py               # 우클릭 컨텍스트 메뉴 등록 (설치)
+    python pdfocr_local.py --uninstall   # 컨텍스트 메뉴 제거
+    python pdfocr_local.py --txt <파일>  # txt로 저장 (기본)
+    python pdfocr_local.py --pdf <파일>  # 검색 가능한 PDF로 저장
 """
 import os
 import shutil
@@ -26,10 +27,17 @@ for _stream in (sys.stdout, sys.stderr):
         except (AttributeError, OSError):
             pass
 
-MENU_KEY_BASE = r"Software\Classes\SystemFileAssociations\.pdf\shell"
-MENU_TXT = (MENU_KEY_BASE + r"\pdfOCR_local_txt", "텍스트로 변환(pdfOCR_local)", "--txt")
-MENU_PDF = (MENU_KEY_BASE + r"\pdfOCR_local_pdf", "검색 가능한 PDF로 변환(pdfOCR_local)", "--pdf")
-MENU_KEY_LEGACY = MENU_KEY_BASE + r"\pdfOCR_local"  # 구버전 단일 메뉴 (제거 대상)
+# 우클릭 메뉴를 .pdf와 이미지(perceived type=image: jpg/png/bmp/tif/gif/webp)에 등록
+MENU_SCOPES = (
+    r"Software\Classes\SystemFileAssociations\.pdf\shell",
+    r"Software\Classes\SystemFileAssociations\image\shell",
+)
+MENU_VERBS = (
+    ("pdfOCR_local_txt", "텍스트로 변환(pdfOCR_local)", "--txt"),
+    ("pdfOCR_local_pdf", "검색 가능한 PDF로 변환(pdfOCR_local)", "--pdf"),
+)
+MENU_LEGACY = r"Software\Classes\SystemFileAssociations\.pdf\shell\pdfOCR_local"  # 구버전 단일 메뉴
+SUPPORTED_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".gif", ".webp")
 RENDER_DPI = 200          # 페이지 렌더링 해상도 (OCR 품질/속도 균형)
 MAX_SIDE = 4000           # OCR 입력 이미지 한 변 최대 픽셀 (초과 시 축소)
 MIN_SIDE = 50             # OneOCR 엔진이 거부하는 최소 변 길이 (미만이면 확대)
@@ -388,35 +396,71 @@ def load_engine(page_count=None):
     return RapidOcrBackend(page_count)
 
 
-def _open_pdf(pdf_path):
+def load_source(path):
+    """PDF/이미지 파일을 열어 (총 페이지 수, 페이지 생성기)를 돌려준다.
+
+    생성기는 (index, PIL.RGB, ppp)를 순서대로 yield한다. ppp(points per pixel)는
+    픽셀 좌표를 PDF 포인트로 환산하는 계수로, 검색 가능한 PDF 좌표 매핑에 쓰인다.
+    """
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"파일이 없습니다: {path}")
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        return _load_pdf_source(path)
+    if ext in SUPPORTED_IMAGE_EXTS:
+        return _load_image_source(path)
+    raise RuntimeError(f"지원하지 않는 파일 형식입니다: {ext or '(확장자 없음)'}")
+
+
+def _load_pdf_source(path):
     import pymupdf
-    pdf_path = os.path.abspath(pdf_path)
-    if not os.path.isfile(pdf_path):
-        raise FileNotFoundError(f"파일이 없습니다: {pdf_path}")
-    print(f"PDF 열기: {pdf_path}")
-    doc = pymupdf.open(pdf_path)
+    from PIL import Image
+
+    print(f"PDF 열기: {path}")
+    doc = pymupdf.open(path)
     if doc.needs_pass:
         raise RuntimeError("암호로 보호된 PDF입니다. 암호 해제 후 다시 시도해 주세요.")
     if doc.page_count == 0:
         raise RuntimeError("페이지가 없는 PDF입니다 (파일이 손상되었을 수 있습니다).")
-    return pdf_path, doc
-
-
-def _render_page(page):
-    import pymupdf
-    from PIL import Image
     zoom = RENDER_DPI / 72.0
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom),
-                          colorspace=pymupdf.csRGB, alpha=False)
-    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples), zoom
+
+    def gen():
+        try:
+            for i, page in enumerate(doc, start=1):
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom),
+                                      colorspace=pymupdf.csRGB, alpha=False)
+                img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                yield i, img, 72.0 / RENDER_DPI
+        finally:
+            doc.close()
+
+    return doc.page_count, gen()
 
 
-def ocr_pdf(pdf_path):
-    """각 페이지를 OCR해 같은 이름의 .txt로 저장한다."""
-    pdf_path, doc = _open_pdf(pdf_path)
-    total = doc.page_count
+def _load_image_source(path):
+    from PIL import Image, ImageSequence
+
+    print(f"이미지 열기: {path}")
+    im = Image.open(path)
+    frames = [f.convert("RGB") for f in ImageSequence.Iterator(im)]  # 다중 프레임 TIFF 등 대응
+    dpi = im.info.get("dpi", (96, 96))
+    d = dpi[0] if isinstance(dpi, (tuple, list)) else dpi
+    ppp = 72.0 / (d if d and d > 1 else 96)
+
+    def gen():
+        for i, frame in enumerate(frames, start=1):
+            yield i, frame, ppp
+
+    return len(frames), gen()
+
+
+def convert_to_txt(path):
+    """PDF/이미지의 각 페이지를 OCR해 같은 이름의 .txt로 저장한다."""
+    path = os.path.abspath(path)
+    total, pages = load_source(path)
     # OCR 전에 출력 파일부터 확보해, 변환을 다 끝낸 뒤 저장에 실패하는 일이 없게 한다
-    out_path = reserve_output(pdf_path, ".txt")
+    out_path = reserve_output(path, ".txt")
 
     with OcrSlot():
         print(f"총 {total}페이지, OCR 엔진 로딩 중...")
@@ -426,8 +470,7 @@ def ocr_pdf(pdf_path):
         failed = 0
         with open(out_path, "w", encoding="utf-8-sig", newline="\r\n") as out_file:
             out_file.write(f"[OCR 엔진: {backend.name}]\n\n")
-            for i, page in enumerate(doc, start=1):
-                img, _ = _render_page(page)
+            for i, img, _ in pages:
                 text, error, _ = backend.recognize(img)
                 if error:
                     failed += 1
@@ -439,7 +482,6 @@ def ocr_pdf(pdf_path):
                     out_file.write("\n\n")
                 out_file.write(f"===== 페이지 {i} / {total} =====\n{text}")
                 out_file.flush()
-        doc.close()
 
     print(f"\n저장 완료: {out_path}  ({time.time() - t0:.1f}초)")
     if failed:
@@ -457,16 +499,17 @@ def _load_text_font():
     return pymupdf.Font("korea")  # 폴백: 내장 CJK 폰트
 
 
-def _draw_text_layer(page, segments, font, zoom):
+def _draw_text_layer(page, segments, font, ppp):
     """줄 박스(입력 픽셀 좌표)에 맞춰 투명 텍스트를 줄 단위로 얹는다(render_mode=3).
 
-    줄 단위로 심으므로 PDF 추출 시 줄 안에서 불필요한 공백이 끼지 않는다.
+    ppp = points per pixel(픽셀→포인트 환산 계수). 줄 단위로 심으므로 PDF 추출 시
+    줄 안에서 불필요한 공백이 끼지 않는다.
     """
     import pymupdf
     tw = pymupdf.TextWriter(page.rect)
     placed = 0
     for seg in segments:
-        x0, y0, x1, y1 = (c / zoom for c in seg["bbox"])
+        x0, y0, x1, y1 = (c * ppp for c in seg["bbox"])
         bw, bh = x1 - x0, y1 - y0
         if bw <= 0 or bh <= 0:
             continue
@@ -482,14 +525,14 @@ def _draw_text_layer(page, segments, font, zoom):
     return placed
 
 
-def ocr_pdf_searchable(pdf_path):
-    """각 페이지 이미지 위에 투명 텍스트를 얹어 검색 가능한 PDF를 만든다."""
+def convert_to_searchable_pdf(path):
+    """PDF/이미지의 각 페이지 위에 투명 텍스트를 얹어 검색 가능한 PDF를 만든다."""
     import io
     import pymupdf
 
-    pdf_path, doc = _open_pdf(pdf_path)
-    total = doc.page_count
-    out_path = reserve_output(pdf_path, "_OCR.pdf")
+    path = os.path.abspath(path)
+    total, pages = load_source(path)
+    out_path = reserve_output(path, "_OCR.pdf")
 
     with OcrSlot():
         print(f"총 {total}페이지, OCR 엔진 로딩 중...")
@@ -499,11 +542,10 @@ def ocr_pdf_searchable(pdf_path):
         out_doc = pymupdf.open()
         t0 = time.time()
         failed = 0
-        for i, page in enumerate(doc, start=1):
-            img, zoom = _render_page(page)
+        for i, img, ppp in pages:
             text, error, segments = backend.recognize(img)
             # 페이지 이미지를 새 페이지로 깔고(픽셀→포인트), 그 위에 텍스트 레이어
-            npage = out_doc.new_page(width=img.width / zoom, height=img.height / zoom)
+            npage = out_doc.new_page(width=img.width * ppp, height=img.height * ppp)
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=JPEG_QUALITY)
             npage.insert_image(npage.rect, stream=buf.getvalue())
@@ -511,12 +553,11 @@ def ocr_pdf_searchable(pdf_path):
                 failed += 1
                 print(f"  [{i}/{total}] 실패: {error} (이미지만 저장)")
                 continue
-            n = _draw_text_layer(npage, segments, font, zoom)
+            n = _draw_text_layer(npage, segments, font, ppp)
             print(f"  [{i}/{total}] 완료 ({n}줄)")
         out_doc.subset_fonts()
         out_doc.save(out_path, garbage=4, deflate=True)
         out_doc.close()
-        doc.close()
 
     print(f"\n저장 완료: {out_path}  ({time.time() - t0:.1f}초)")
     if failed:
@@ -548,23 +589,29 @@ def _delete_menu(key_path):
 
 
 def install():
-    """HKCU에 .pdf 우클릭 메뉴 두 개(txt / 검색 가능한 PDF)를 등록한다."""
+    """HKCU에 PDF·이미지 우클릭 메뉴 두 개(txt / 검색 가능한 PDF)를 등록한다."""
     if not os.path.isfile(VENV_PYTHON):
         raise FileNotFoundError(f"venv 파이썬이 없습니다: {VENV_PYTHON}")
     ensure_engine_files()
 
-    _delete_menu(MENU_KEY_LEGACY)  # 구버전 단일 메뉴가 있으면 정리
-    for key_path, label, flag in (MENU_TXT, MENU_PDF):
-        cmd = _register_menu(key_path, label, flag)
-        print(f"등록: {label}\n       {cmd}")
+    _delete_menu(MENU_LEGACY)  # 구버전 단일 메뉴가 있으면 정리
+    for scope in MENU_SCOPES:
+        for verb, label, flag in MENU_VERBS:
+            _register_menu(scope + "\\" + verb, label, flag)
 
-    print("\nPDF 파일을 우클릭하면 두 메뉴가 보입니다.")
+    print("우클릭 메뉴 등록 완료 (PDF + 이미지 파일):")
+    for _, label, _ in MENU_VERBS:
+        print(f"  - {label}")
+    print("\nPDF나 이미지 파일을 우클릭하면 보입니다.")
     print("(윈도우 11에서는 [추가 옵션 표시]를 누르면 나타납니다)")
     print("제거하려면:  python pdfocr_local.py --uninstall")
 
 
 def uninstall():
-    removed = _delete_menu(MENU_TXT[0]) | _delete_menu(MENU_PDF[0]) | _delete_menu(MENU_KEY_LEGACY)
+    removed = _delete_menu(MENU_LEGACY)
+    for scope in MENU_SCOPES:
+        for verb, _, _ in MENU_VERBS:
+            removed |= _delete_menu(scope + "\\" + verb)
     print("컨텍스트 메뉴를 제거했습니다." if removed else "등록된 컨텍스트 메뉴가 없습니다.")
 
 
@@ -576,13 +623,13 @@ def main():
         elif args[0] == "--uninstall":
             uninstall()
         elif args[0] == "--pdf":
-            ocr_pdf_searchable(args[1])
+            convert_to_searchable_pdf(args[1])
             time.sleep(3)  # 창이 바로 닫히지 않게 결과를 잠시 보여준다
         elif args[0] == "--txt":
-            ocr_pdf(args[1])
+            convert_to_txt(args[1])
             time.sleep(3)
         else:
-            ocr_pdf(args[0])  # 구버전 호환: 플래그 없는 경로는 txt
+            convert_to_txt(args[0])  # 구버전 호환: 플래그 없는 경로는 txt
             time.sleep(3)
     except Exception:
         traceback.print_exc()
