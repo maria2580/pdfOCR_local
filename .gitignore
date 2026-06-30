@@ -10,6 +10,7 @@ oneocr_files/
 # 테스트 산출물 (make_test_pdf.py로 재생성)
 테스트 문서*.pdf
 테스트 문서*.txt
+*_OCR.pdf
 test_image.png
 run_log.txt
 
