@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """
 pdfOCR_local — PDF·이미지(jpg/png/bmp/tif/gif/webp)를 페이지별 이미지로 다뤄
-OneOCR(윈도우 캡처 도구 엔진)로 텍스트를 추출한다. 두 가지 출력 모드를 PDF·이미지
-파일 우클릭 메뉴로 제공한다.
-  - 텍스트로 변환:        같은 이름의 .txt 저장
+OneOCR(윈도우 캡처 도구 엔진)로 텍스트를 추출하고, 각 페이지의 QR도 검출·디코딩한다.
+두 가지 출력 모드를 PDF·이미지 파일 우클릭 메뉴로 제공한다.
+  - 텍스트로 변환:        같은 이름의 .txt 저장 (QR은 [QR n] 줄로 추가)
   - 검색 가능한 PDF로 변환: 이미지 위에 투명 텍스트를 얹어 드래그·검색 가능한
-                          이름_OCR.pdf 저장
+                          이름_OCR.pdf 저장 (QR 내용은 QR 위치에 투명 텍스트)
+
+QR은 zxing-cpp로 페이지당 여러 개까지 검출하며, OCR 엔진과 무관하게 동작한다.
 
 사용법:
     python pdfocr_local.py               # 우클릭 컨텍스트 메뉴 등록 (설치)
@@ -455,8 +457,36 @@ def _load_image_source(path):
     return len(frames), gen()
 
 
+def detect_qr(img):
+    """페이지 이미지에서 QR을 검출·디코딩한다 (엔진 무관, zxing-cpp 사용).
+
+    반환: [{'text': str, 'bbox': (x0,y0,x1,y1)}] (입력 img의 픽셀 좌표).
+    한 페이지에 여러 개여도 모두 반환. zxing이 없거나 오류면 [](기능 비활성)로
+    OCR 본체에 영향을 주지 않는다. zxing은 해상도에 강건해 200 DPI에서도 검출된다.
+    """
+    try:
+        import zxingcpp
+    except ImportError:
+        return []
+    import numpy as np
+    gray = np.asarray(img.convert("L"))
+    try:
+        results = zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode)
+    except Exception:
+        return []
+    out = []
+    for r in results:
+        if not r.text:
+            continue
+        p = r.position
+        xs = (p.top_left.x, p.top_right.x, p.bottom_right.x, p.bottom_left.x)
+        ys = (p.top_left.y, p.top_right.y, p.bottom_right.y, p.bottom_left.y)
+        out.append({"text": r.text, "bbox": (min(xs), min(ys), max(xs), max(ys))})
+    return out
+
+
 def convert_to_txt(path):
-    """PDF/이미지의 각 페이지를 OCR해 같은 이름의 .txt로 저장한다."""
+    """PDF/이미지의 각 페이지를 OCR하고 QR을 검출해 같은 이름의 .txt로 저장한다."""
     path = os.path.abspath(path)
     total, pages = load_source(path)
     # OCR 전에 출력 파일부터 확보해, 변환을 다 끝낸 뒤 저장에 실패하는 일이 없게 한다
@@ -472,15 +502,18 @@ def convert_to_txt(path):
             out_file.write(f"[OCR 엔진: {backend.name}]\n\n")
             for i, img, _ in pages:
                 text, error, _ = backend.recognize(img)
+                qrs = detect_qr(img)
                 if error:
                     failed += 1
                     text = f"[OCR 실패: {error}]"
-                    print(f"  [{i}/{total}] 실패: {error}")
+                    print(f"  [{i}/{total}] OCR 실패: {error} (QR {len(qrs)}개)")
                 else:
-                    print(f"  [{i}/{total}] 완료 ({len(text)}자)")
+                    print(f"  [{i}/{total}] 완료 ({len(text)}자, QR {len(qrs)}개)")
                 if i > 1:
                     out_file.write("\n\n")
                 out_file.write(f"===== 페이지 {i} / {total} =====\n{text}")
+                for j, q in enumerate(qrs, start=1):
+                    out_file.write(f"\n[QR {j}] {q['text']}")
                 out_file.flush()
 
     print(f"\n저장 완료: {out_path}  ({time.time() - t0:.1f}초)")
@@ -526,7 +559,9 @@ def _draw_text_layer(page, segments, font, ppp):
 
 
 def convert_to_searchable_pdf(path):
-    """PDF/이미지의 각 페이지 위에 투명 텍스트를 얹어 검색 가능한 PDF를 만든다."""
+    """PDF/이미지의 각 페이지 위에 투명 텍스트(OCR 줄 + QR 디코딩)를 얹어
+    검색 가능한 PDF를 만든다. QR은 디코딩 내용이 QR 위치에 투명 텍스트로 들어가
+    QR 위를 드래그/검색하면 내용이 나온다."""
     import io
     import pymupdf
 
@@ -544,17 +579,19 @@ def convert_to_searchable_pdf(path):
         failed = 0
         for i, img, ppp in pages:
             text, error, segments = backend.recognize(img)
+            qrs = detect_qr(img)
             # 페이지 이미지를 새 페이지로 깔고(픽셀→포인트), 그 위에 텍스트 레이어
             npage = out_doc.new_page(width=img.width * ppp, height=img.height * ppp)
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=JPEG_QUALITY)
             npage.insert_image(npage.rect, stream=buf.getvalue())
+            # OCR 줄 + QR을 함께 투명 텍스트로 (OCR 실패 시 segments는 빈 리스트라 QR만)
+            n = _draw_text_layer(npage, segments + qrs, font, ppp)
             if error:
                 failed += 1
-                print(f"  [{i}/{total}] 실패: {error} (이미지만 저장)")
-                continue
-            n = _draw_text_layer(npage, segments, font, ppp)
-            print(f"  [{i}/{total}] 완료 ({n}줄)")
+                print(f"  [{i}/{total}] OCR 실패: {error} (QR {len(qrs)}개)")
+            else:
+                print(f"  [{i}/{total}] 완료 ({len(segments)}줄, QR {len(qrs)}개)")
         out_doc.subset_fonts()
         out_doc.save(out_path, garbage=4, deflate=True)
         out_doc.close()

@@ -7,3 +7,5 @@ pillow==12.2.0
 rapidocr==3.8.2
 # DirectML 빌드: CPU 실행 포함 + DX12 GPU(NVIDIA/AMD/인텔 모두) 가속 가능
 onnxruntime-directml
+# QR 검출/디코딩 (prebuilt 휠, 윈도우 DLL 의존성 없음; OpenCV보다 인식률 월등)
+zxing-cpp
