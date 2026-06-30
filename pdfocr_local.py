@@ -234,9 +234,13 @@ class OneOcrBackend:
         self.engine = oneocr.OcrEngine()
 
     def recognize(self, img):
-        """(텍스트, 오류, 단어목록)을 돌려준다.
+        """(텍스트, 오류, 줄목록)을 돌려준다.
 
-        단어목록 = [{'text', 'bbox': (x0,y0,x1,y1)}] (입력 img의 픽셀 좌표).
+        줄목록 = [{'text', 'bbox': (x0,y0,x1,y1)}] (입력 img의 픽셀 좌표).
+        검색 가능한 PDF의 텍스트 레이어는 '줄' 단위로 심는다 — OneOCR은 한글을
+        음절 단위 단어로 쪼개므로(예: '하나은행'→'하 나 은 행') 단어 박스를 따로
+        심으면 PDF 추출 시 글자마다 공백이 끼지만, line['text']는 올바른
+        띄어쓰기를 담고 있어 줄 단위로 심으면 추출이 깨끗하다.
         오류가 None이 아니면 페이지 실패.
         """
         prepared, skip_reason, scale = prepare_image(img)
@@ -244,13 +248,12 @@ class OneOcrBackend:
             return "", skip_reason, []
         result = self.engine.recognize_pil(prepared)
         sx, sy = scale
-        words = []
+        segments = []
         for line in result.get("lines") or []:
-            for w in line.get("words") or []:
-                rect, txt = w.get("bounding_rect"), w.get("text")
-                if rect and txt:
-                    words.append({"text": txt, "bbox": _quad_to_bbox(rect, sx, sy)})
-        return (result.get("text") or "").strip(), result.get("error"), words
+            rect, txt = line.get("bounding_rect"), line.get("text")
+            if rect and txt:
+                segments.append({"text": txt, "bbox": _quad_to_bbox(rect, sx, sy)})
+        return (result.get("text") or "").strip(), result.get("error"), segments
 
 
 class RapidOcrBackend:
@@ -328,10 +331,10 @@ class RapidOcrBackend:
                    for name in (cp.stdout or "").splitlines())
 
     def recognize(self, img):
-        """(텍스트, 오류, 단어목록)을 돌려준다.
+        """(텍스트, 오류, 줄목록)을 돌려준다.
 
-        RapidOCR의 검출 단위는 줄(영역)이라 bbox도 줄 단위다. 좌표는 입력 img의
-        픽셀 좌표로 환산해 돌려준다.
+        RapidOCR의 검출 단위는 줄(영역)이라 bbox도 줄 단위다 — 검색 가능한 PDF에
+        그대로 줄 단위로 심으면 된다. 좌표는 입력 img의 픽셀 좌표로 환산한다.
         """
         import numpy as np
         ow, oh = img.size
@@ -345,17 +348,17 @@ class RapidOcrBackend:
         bgr = np.asarray(img)[:, :, ::-1]  # RapidOCR은 cv2 관례(BGR) 입력
         result = self.engine(bgr)
         txts = result.txts or []
-        words = []
+        segments = []
         if result.boxes is not None:
             for box, txt in zip(result.boxes, txts):
                 if not txt:
                     continue
                 arr = np.asarray(box)
                 xs, ys = arr[:, 0], arr[:, 1]
-                words.append({"text": txt, "bbox": (
+                segments.append({"text": txt, "bbox": (
                     float(xs.min()) / sx, float(ys.min()) / sy,
                     float(xs.max()) / sx, float(ys.max()) / sy)})
-        return "\n".join(txts).strip(), None, words
+        return "\n".join(txts).strip(), None, segments
 
 
 def load_engine(page_count=None):
@@ -454,22 +457,25 @@ def _load_text_font():
     return pymupdf.Font("korea")  # 폴백: 내장 CJK 폰트
 
 
-def _draw_text_layer(page, words, font, zoom):
-    """단어 박스(입력 픽셀 좌표)에 맞춰 투명 텍스트를 얹는다(render_mode=3)."""
+def _draw_text_layer(page, segments, font, zoom):
+    """줄 박스(입력 픽셀 좌표)에 맞춰 투명 텍스트를 줄 단위로 얹는다(render_mode=3).
+
+    줄 단위로 심으므로 PDF 추출 시 줄 안에서 불필요한 공백이 끼지 않는다.
+    """
     import pymupdf
     tw = pymupdf.TextWriter(page.rect)
     placed = 0
-    for w in words:
-        x0, y0, x1, y1 = (c / zoom for c in w["bbox"])
+    for seg in segments:
+        x0, y0, x1, y1 = (c / zoom for c in seg["bbox"])
         bw, bh = x1 - x0, y1 - y0
         if bw <= 0 or bh <= 0:
             continue
         fs = bh * 0.92
-        tl = font.text_length(w["text"], fontsize=fs)
+        tl = font.text_length(seg["text"], fontsize=fs)
         if tl <= 0:
             continue
-        fs *= bw / tl  # 글자 폭을 박스 폭에 맞춰 드래그 정렬을 정확히
-        tw.append(pymupdf.Point(x0, y1 - bh * 0.18), w["text"], font=font, fontsize=fs)
+        fs *= bw / tl  # 글자 폭을 줄 박스 폭에 맞춰 드래그 정렬을 정확히
+        tw.append(pymupdf.Point(x0, y1 - bh * 0.18), seg["text"], font=font, fontsize=fs)
         placed += 1
     if placed:
         tw.write_text(page, render_mode=3)
@@ -495,7 +501,7 @@ def ocr_pdf_searchable(pdf_path):
         failed = 0
         for i, page in enumerate(doc, start=1):
             img, zoom = _render_page(page)
-            text, error, words = backend.recognize(img)
+            text, error, segments = backend.recognize(img)
             # 페이지 이미지를 새 페이지로 깔고(픽셀→포인트), 그 위에 텍스트 레이어
             npage = out_doc.new_page(width=img.width / zoom, height=img.height / zoom)
             buf = io.BytesIO()
@@ -505,8 +511,8 @@ def ocr_pdf_searchable(pdf_path):
                 failed += 1
                 print(f"  [{i}/{total}] 실패: {error} (이미지만 저장)")
                 continue
-            n = _draw_text_layer(npage, words, font, zoom)
-            print(f"  [{i}/{total}] 완료 ({n}단어)")
+            n = _draw_text_layer(npage, segments, font, zoom)
+            print(f"  [{i}/{total}] 완료 ({n}줄)")
         out_doc.subset_fonts()
         out_doc.save(out_path, garbage=4, deflate=True)
         out_doc.close()
