@@ -11,6 +11,7 @@ oneocr_files/
 테스트 문서*.pdf
 테스트 문서*.txt
 *_OCR.pdf
+*_images/
 test_image.png
 run_log.txt
 

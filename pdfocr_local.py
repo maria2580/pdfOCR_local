@@ -2,10 +2,11 @@
 """
 pdfOCR_local — PDF·이미지(jpg/png/bmp/tif/gif/webp)를 페이지별 이미지로 다뤄
 OneOCR(윈도우 캡처 도구 엔진)로 텍스트를 추출하고, 각 페이지의 QR도 검출·디코딩한다.
-두 가지 출력 모드를 PDF·이미지 파일 우클릭 메뉴로 제공한다.
+세 가지 출력 모드를 우클릭 메뉴로 제공한다.
   - 텍스트로 변환:        같은 이름의 .txt 저장 (QR은 [QR n] 줄로 추가)
   - 검색 가능한 PDF로 변환: 이미지 위에 투명 텍스트를 얹어 드래그·검색 가능한
                           이름_OCR.pdf 저장 (QR 내용은 QR 위치에 투명 텍스트)
+  - 이미지로 변환:        PDF 각 페이지를 이름_images 폴더에 PNG/JPG로 저장 (OCR 없음)
 
 QR은 zxing-cpp로 페이지당 여러 개까지 검출하며, OCR 엔진과 무관하게 동작한다.
 
@@ -14,6 +15,7 @@ QR은 zxing-cpp로 페이지당 여러 개까지 검출하며, OCR 엔진과 무
     python pdfocr_local.py --uninstall   # 컨텍스트 메뉴 제거
     python pdfocr_local.py --txt <파일>  # txt로 저장 (기본)
     python pdfocr_local.py --pdf <파일>  # 검색 가능한 PDF로 저장
+    python pdfocr_local.py --img <PDF>   # 페이지별 이미지 파일로 저장
 """
 import os
 import shutil
@@ -30,17 +32,21 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 # 우클릭 메뉴를 .pdf와 이미지(perceived type=image: jpg/png/bmp/tif/gif/webp)에 등록
-MENU_SCOPES = (
-    r"Software\Classes\SystemFileAssociations\.pdf\shell",
-    r"Software\Classes\SystemFileAssociations\image\shell",
-)
+PDF_SCOPE = r"Software\Classes\SystemFileAssociations\.pdf\shell"
+IMAGE_SCOPE = r"Software\Classes\SystemFileAssociations\image\shell"
+MENU_SCOPES = (PDF_SCOPE, IMAGE_SCOPE)
+# (레지스트리 키 이름, 메뉴 라벨, 실행 플래그, 등록할 스코프)
 MENU_VERBS = (
-    ("pdfOCR_local_txt", "텍스트로 변환(pdfOCR_local)", "--txt"),
-    ("pdfOCR_local_pdf", "검색 가능한 PDF로 변환(pdfOCR_local)", "--pdf"),
+    ("pdfOCR_local_txt", "텍스트로 변환(pdfOCR_local)", "--txt", MENU_SCOPES),
+    ("pdfOCR_local_pdf", "검색 가능한 PDF로 변환(pdfOCR_local)", "--pdf", MENU_SCOPES),
+    # 이미지→이미지는 의미가 없으므로 PDF에만 등록
+    ("pdfOCR_local_img", "이미지로 변환(pdfOCR_local)", "--img", (PDF_SCOPE,)),
 )
 MENU_LEGACY = r"Software\Classes\SystemFileAssociations\.pdf\shell\pdfOCR_local"  # 구버전 단일 메뉴
 SUPPORTED_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".gif", ".webp")
 RENDER_DPI = 200          # 페이지 렌더링 해상도 (OCR 품질/속도 균형)
+IMAGE_EXPORT_DPI = 200    # 이미지 추출 기본 해상도 (PDFOCR_IMAGE_DPI로 변경 가능)
+IMAGE_EXPORT_FORMAT = "png"   # 이미지 추출 기본 형식 (PDFOCR_IMAGE_FORMAT: png|jpg)
 MAX_SIDE = 4000           # OCR 입력 이미지 한 변 최대 픽셀 (초과 시 축소)
 MIN_SIDE = 50             # OneOCR 엔진이 거부하는 최소 변 길이 (미만이면 확대)
 ENGINE_MAX = 10000        # OneOCR 엔진이 거부하는 최대 변 길이
@@ -169,6 +175,32 @@ def reserve_output(pdf_path, suffix):
         docs = os.path.join(os.path.expanduser("~"), "Documents")
         print(f"PDF 폴더에 쓸 수 없어 내 문서 폴더에 저장합니다: {docs}")
         return _reserve_unique(os.path.join(docs, os.path.basename(target)))
+
+
+def _reserve_unique_dir(path):
+    """'name' → 'name (1)' → ... 순으로 새 폴더를 만들어 그 경로를 반환한다.
+
+    os.mkdir은 이미 있으면 FileExistsError를 내므로 확인·생성 사이 경쟁이 없다.
+    """
+    candidate, n = path, 0
+    while True:
+        try:
+            os.mkdir(candidate)
+            return candidate
+        except FileExistsError:
+            n += 1
+            candidate = f"{path} ({n})"
+
+
+def reserve_output_dir(src_path, suffix):
+    """출력 폴더를 원본 옆에 만들고, 쓰기 불가면 내 문서 폴더로 대체한다."""
+    target = os.path.splitext(src_path)[0] + suffix
+    try:
+        return _reserve_unique_dir(target)
+    except OSError:
+        docs = os.path.join(os.path.expanduser("~"), "Documents")
+        print(f"원본 폴더에 쓸 수 없어 내 문서 폴더에 저장합니다: {docs}")
+        return _reserve_unique_dir(os.path.join(docs, os.path.basename(target)))
 
 
 class OcrSlot:
@@ -398,24 +430,25 @@ def load_engine(page_count=None):
     return RapidOcrBackend(page_count)
 
 
-def load_source(path):
+def load_source(path, dpi=None):
     """PDF/이미지 파일을 열어 (총 페이지 수, 페이지 생성기)를 돌려준다.
 
     생성기는 (index, PIL.RGB, ppp)를 순서대로 yield한다. ppp(points per pixel)는
     픽셀 좌표를 PDF 포인트로 환산하는 계수로, 검색 가능한 PDF 좌표 매핑에 쓰인다.
+    dpi를 주면 PDF 렌더링 해상도를 바꾼다(이미지 입력에는 영향 없음 — 원본 픽셀 사용).
     """
     path = os.path.abspath(path)
     if not os.path.isfile(path):
         raise FileNotFoundError(f"파일이 없습니다: {path}")
     ext = os.path.splitext(path)[1].lower()
     if ext == ".pdf":
-        return _load_pdf_source(path)
+        return _load_pdf_source(path, dpi or RENDER_DPI)
     if ext in SUPPORTED_IMAGE_EXTS:
         return _load_image_source(path)
     raise RuntimeError(f"지원하지 않는 파일 형식입니다: {ext or '(확장자 없음)'}")
 
 
-def _load_pdf_source(path):
+def _load_pdf_source(path, dpi):
     import pymupdf
     from PIL import Image
 
@@ -425,7 +458,7 @@ def _load_pdf_source(path):
         raise RuntimeError("암호로 보호된 PDF입니다. 암호 해제 후 다시 시도해 주세요.")
     if doc.page_count == 0:
         raise RuntimeError("페이지가 없는 PDF입니다 (파일이 손상되었을 수 있습니다).")
-    zoom = RENDER_DPI / 72.0
+    zoom = dpi / 72.0
 
     def gen():
         try:
@@ -433,7 +466,7 @@ def _load_pdf_source(path):
                 pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom),
                                       colorspace=pymupdf.csRGB, alpha=False)
                 img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                yield i, img, 72.0 / RENDER_DPI
+                yield i, img, 72.0 / dpi
         finally:
             doc.close()
 
@@ -602,6 +635,50 @@ def convert_to_searchable_pdf(path):
     return out_path
 
 
+def _image_export_settings():
+    """이미지 추출 해상도·형식 (환경 변수로 조절)."""
+    try:
+        dpi = int(os.environ.get("PDFOCR_IMAGE_DPI", IMAGE_EXPORT_DPI))
+    except ValueError:
+        dpi = IMAGE_EXPORT_DPI
+    dpi = max(50, min(dpi, 600))  # 과도한 값으로 메모리를 터뜨리지 않게 제한
+    fmt = os.environ.get("PDFOCR_IMAGE_FORMAT", IMAGE_EXPORT_FORMAT).lower().lstrip(".")
+    return dpi, ("jpg" if fmt in ("jpg", "jpeg") else "png")
+
+
+def convert_to_images(path):
+    """PDF의 각 페이지를 이미지 파일로 저장한다 (원본 옆 '<이름>_images' 폴더).
+
+    OCR을 하지 않으므로 엔진을 올리지 않고 빠르게 끝난다.
+    해상도·형식: PDFOCR_IMAGE_DPI(기본 200), PDFOCR_IMAGE_FORMAT(png|jpg).
+    """
+    path = os.path.abspath(path)
+    dpi, fmt = _image_export_settings()
+    total, pages = load_source(path, dpi=dpi)
+    # 페이지 수만큼 파일이 생기므로 원본 옆에 흩뿌리지 않고 폴더로 모은다
+    out_dir = reserve_output_dir(path, "_images")
+    stem = os.path.splitext(os.path.basename(path))[0]
+    digits = max(3, len(str(total)))
+
+    print(f"총 {total}페이지 → {fmt.upper()} {dpi} DPI, 저장 폴더: {out_dir}")
+    t0 = time.time()
+    total_bytes = 0
+    for i, img, _ in pages:
+        name = f"{stem}_p{i:0{digits}d}.{fmt}"
+        dest = os.path.join(out_dir, name)
+        if fmt == "jpg":
+            img.save(dest, format="JPEG", quality=JPEG_QUALITY, dpi=(dpi, dpi))
+        else:
+            img.save(dest, format="PNG", dpi=(dpi, dpi))
+        size = os.path.getsize(dest)
+        total_bytes += size
+        print(f"  [{i}/{total}] {name}  {img.width}x{img.height}  {size/1024:.0f}KB")
+
+    print(f"\n저장 완료: {out_dir}")
+    print(f"  {total}개 파일, 총 {total_bytes/1024/1024:.1f}MB ({time.time() - t0:.1f}초)")
+    return out_dir
+
+
 def _register_menu(key_path, label, flag):
     import winreg
     command = f'"{VENV_PYTHON}" "{SCRIPT_PATH}" {flag} "%1"'
@@ -632,13 +709,14 @@ def install():
     ensure_engine_files()
 
     _delete_menu(MENU_LEGACY)  # 구버전 단일 메뉴가 있으면 정리
-    for scope in MENU_SCOPES:
-        for verb, label, flag in MENU_VERBS:
+    for verb, label, flag, scopes in MENU_VERBS:
+        for scope in scopes:
             _register_menu(scope + "\\" + verb, label, flag)
 
-    print("우클릭 메뉴 등록 완료 (PDF + 이미지 파일):")
-    for _, label, _ in MENU_VERBS:
-        print(f"  - {label}")
+    print("우클릭 메뉴 등록 완료:")
+    for _, label, _, scopes in MENU_VERBS:
+        where = "PDF + 이미지" if len(scopes) > 1 else "PDF"
+        print(f"  - {label}  [{where}]")
     print("\nPDF나 이미지 파일을 우클릭하면 보입니다.")
     print("(윈도우 11에서는 [추가 옵션 표시]를 누르면 나타납니다)")
     print("제거하려면:  python pdfocr_local.py --uninstall")
@@ -646,8 +724,9 @@ def install():
 
 def uninstall():
     removed = _delete_menu(MENU_LEGACY)
+    # 스코프가 바뀐 구버전 잔재도 지우려고 모든 스코프에서 시도한다
     for scope in MENU_SCOPES:
-        for verb, _, _ in MENU_VERBS:
+        for verb, _, _, _ in MENU_VERBS:
             removed |= _delete_menu(scope + "\\" + verb)
     print("컨텍스트 메뉴를 제거했습니다." if removed else "등록된 컨텍스트 메뉴가 없습니다.")
 
@@ -664,6 +743,9 @@ def main():
             time.sleep(3)  # 창이 바로 닫히지 않게 결과를 잠시 보여준다
         elif args[0] == "--txt":
             convert_to_txt(args[1])
+            time.sleep(3)
+        elif args[0] == "--img":
+            convert_to_images(args[1])
             time.sleep(3)
         else:
             convert_to_txt(args[0])  # 구버전 호환: 플래그 없는 경로는 txt

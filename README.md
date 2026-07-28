@@ -8,15 +8,31 @@
 가지 변환 메뉴가 나타납니다. 각 페이지를 이미지로 다뤄 OCR 처리한 뒤 같은 폴더에
 저장하며, 인터넷 연결 없이 완전히 로컬에서 동작합니다.
 
-## 두 가지 출력 모드 (우클릭 메뉴)
+## 세 가지 출력 모드 (우클릭 메뉴)
 
-| 메뉴 | 출력 | 용도 |
-|---|---|---|
-| **텍스트로 변환(pdfOCR_local)** | `이름.txt` | 인식된 텍스트 + QR 내용 추출 |
-| **검색 가능한 PDF로 변환(pdfOCR_local)** | `이름_OCR.pdf` | 원본 이미지 위에 투명 텍스트(OCR+QR)를 얹어 **드래그·복사·Ctrl+F 검색**이 되는 PDF |
+| 메뉴 | 대상 | 출력 | 용도 |
+|---|---|---|---|
+| **텍스트로 변환(pdfOCR_local)** | PDF·이미지 | `이름.txt` | 인식된 텍스트 + QR 내용 추출 |
+| **검색 가능한 PDF로 변환(pdfOCR_local)** | PDF·이미지 | `이름_OCR.pdf` | 원본 이미지 위에 투명 텍스트(OCR+QR)를 얹어 **드래그·복사·Ctrl+F 검색**이 되는 PDF |
+| **이미지로 변환(pdfOCR_local)** | PDF | `이름_images\` 폴더 | 각 페이지를 이미지 파일로 추출 (OCR 안 함 → 빠름) |
 
 PDF는 페이지별로, 이미지는 파일 단위(다중 프레임 TIFF는 프레임별)로 처리합니다.
 이미지를 검색 가능한 PDF로 변환하면 그 이미지를 페이지로 하는 1장짜리 PDF가 됩니다.
+
+### 이미지로 변환
+
+PDF 각 페이지를 `<이름>_images\<이름>_p001.png` 형식으로 저장합니다(페이지 수만큼
+파일이 생기므로 폴더로 모읍니다. 폴더가 이미 있으면 `_images (1)`로 회피).
+OCR 엔진을 올리지 않아 5페이지 약 2초로 빠릅니다.
+
+```powershell
+# 기본: PNG 200 DPI. 환경 변수로 형식·해상도 변경
+$env:PDFOCR_IMAGE_FORMAT="jpg"   # png(기본) | jpg
+$env:PDFOCR_IMAGE_DPI="300"      # 50~600 (기본 200)
+```
+
+실측 참고(5페이지): PNG 200 DPI = 12.4MB, JPG 300 DPI = 3.8MB. 보관·재활용 목적이면
+JPG 300이 크기 대비 품질이 좋고, 무손실이 필요하면 PNG를 쓰세요.
 
 ### QR 검출
 
@@ -83,7 +99,7 @@ OneOCR 엔진 파일(~114MB)은 저장소에 포함되지 않으며, 첫 실행 
 ## 명령어
 
 ```powershell
-# 설치 (우클릭 메뉴 두 개 등록, 관리자 권한 불필요 - HKCU 사용)
+# 설치 (우클릭 메뉴 등록, 관리자 권한 불필요 - HKCU 사용)
 .venv\Scripts\python.exe pdfocr_local.py
 
 # 제거
@@ -92,6 +108,7 @@ OneOCR 엔진 파일(~114MB)은 저장소에 포함되지 않으며, 첫 실행 
 # 수동 실행
 .venv\Scripts\python.exe pdfocr_local.py --txt "문서.pdf"   # 텍스트(.txt)
 .venv\Scripts\python.exe pdfocr_local.py --pdf "문서.pdf"   # 검색 가능한 PDF(_OCR.pdf)
+.venv\Scripts\python.exe pdfocr_local.py --img "문서.pdf"   # 페이지별 이미지(_images 폴더)
 ```
 
 ## 엔진 폴백 체인 (3단계)
